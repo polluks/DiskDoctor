@@ -99,6 +99,7 @@ Credits / references:
 - Amiga Fast File System (FFS/OFS) on-disk structure documentation
 - Linux AFFS driver conventions (fs/affs) for structure/bitmap semantics
 - fsck.affs by Ales Smodis (historical reference; consulted for layout comparison)
+- Icon source: https://commons.wikimedia.org/wiki/File:Noto_Emoji_Oreo_1f691.svg
 
 Thanks to the Amiga and MorphOS community for keeping the platform alive.
 @endnode
