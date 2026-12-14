@@ -1,0 +1,112 @@
+@database DiskDoctor.guide
+@master DiskDoctor.guide
+$VER: DiskDoctor.guide 1.0 (14.12.2026)
+
+@node Main "DiskDoctor"
+@{b}DiskDoctor 1.0@{ub}
+FFS/OFS volume checker for MorphOS
+===================================
+
+DiskDoctor checks an Amiga Fast File System (FFS/OFS) volume image or device
+for structural inconsistencies and can rebuild the allocation bitmap.
+
+@{" Requirements " link Requirements}
+@{" Usage        " link Usage}
+@{" Options      " link Options}
+@{" What it checks " link Checks}
+@{" Repair mode  " link Repair}
+@{" Credits      " link Credits}
+@{" License      " link License}
+@endnode
+
+@node Requirements "Requirements"
+@{b}Requirements@{ub}
+
+- MorphOS (or a compatible POSIX environment for image checking)
+- An FFS/OFS volume image or device to check
+
+Supported DOS types:
+  DOS\0 (OFS), DOS\1 (FFS), DOS\2 (OFS-INTL), DOS\3 (FFS-INTL),
+  DOS\4 (OFS-DC), DOS\5 (FFS-DC), and muFS variants.
+@endnode
+
+@node Usage "Usage"
+@{b}Usage@{ub}
+
+  DiskDoctor [-v] [-n] <volume-image-or-device>
+  DiskDoctor --fix [--yes] <volume-image-or-device>
+  DiskDoctor --version
+
+Examples:
+
+  DiskDoctor DH0.img
+  DiskDoctor --fix Work:Backups/DH0.img
+  DiskDoctor -v --fix DH0.img
+@endnode
+
+@node Options "Options"
+@{b}Options@{ub}
+
+  -v, --verbose   List files/blocks while scanning
+  -n, --dry-run   Check only, never write (default)
+  -f, --fix       Attempt repairs (rebuild bitmap / fix root bitmap flag)
+  -y, --yes       Assume "yes" to repair prompts
+  -V, --version   Show version
+  -h, --help      Show help
+
+Exit codes:
+  0  No errors found
+  1  Errors found
+  2  Usage / I/O error
+@endnode
+
+@node Checks "What it checks"
+@{b}What it checks@{ub}
+
+- Boot/root block identification and DOS type detection
+- Root block validity (type, checksum, hash size, bitmap pointers/flag)
+- Directory hash chains (block type, checksum, self/parent pointers,
+  name length, hash-slot placement)
+- File header/extension block chains and data block references
+- OFS data block headers/checksums
+- Bitmap consistency:
+    * blocks referenced but marked free in bitmap
+    * allocated-but-unreferenced (lost) blocks
+    * cross-referenced blocks
+
+Notes:
+- The checker is focused on structural and bitmap integrity.
+- It does not perform full data-content recovery/salvage.
+@endnode
+
+@node Repair "Repair mode"
+@{b}Repair mode@{ub}
+
+When run with @{b}--fix@{ub}, DiskDoctor can rebuild the allocation bitmap from
+the blocks found during the scan and mark the root bitmap-valid flag.
+
+Use @{b}--yes@{ub} to auto-confirm repair prompts.
+
+@{b}Important:@{ub} Always keep a backup of a damaged volume before writing repairs.
+@endnode
+
+@node Credits "Credits"
+@{b}Credits@{ub}
+
+DiskDoctor for MorphOS FFS/OFS.
+
+Credits / references:
+- Amiga Fast File System (FFS/OFS) on-disk structure documentation
+- Linux AFFS driver conventions (fs/affs) for structure/bitmap semantics
+- fsck.affs by Ales Smodis (historical reference; consulted for layout comparison)
+
+Thanks to the Amiga and MorphOS community for keeping the platform alive.
+@endnode
+
+@node License "License"
+@{b}License@{ub}
+
+DiskDoctor is provided under the MIT license.
+
+Copyright (C) 2026
+@endnode
