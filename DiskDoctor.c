@@ -181,6 +181,7 @@ static int ask_yes(DD *dd, const char *fmt, ...)
 	return (buf[0] == 'y' || buf[0] == 'Y');
 }
 
+
 static int is_valid_block(const DD *dd, uint32_t blk)
 {
 	return blk > 0 && blk < dd->total_blocks;
@@ -641,7 +642,7 @@ static void check_name(DD *dd, const uint8_t *buf, uint32_t blk)
 	}
 }
 
-static void walk_file_data(DD *dd, uint32_t header_blk, const uint8_t *hdr)
+static void walk_file_data(DD *dd, uint32_t header_blk, uint8_t *hdr)
 {
 	uint32_t bsize = dd->bsize;
 	uint32_t hash_size = dd->hash_size;
@@ -652,17 +653,29 @@ static void walk_file_data(DD *dd, uint32_t header_blk, const uint8_t *hdr)
 	uint32_t seen_data = 0;
 
 	/* iterate table slots - for file headers/extensions these hold data block pointers */
+	{
+	int hdr_dirty = 0;
 	for (i = 0; i < hash_size; i++) {
 		uint32_t db = rd32(hdr + 24 + i * 4);
 		if (db == 0) continue;
 		seen_data++;
 		if (!is_valid_block(dd, db)) {
 			dd_err(dd, "File header %u: data block pointer %u (slot %u) out of range", header_blk, db, i);
+			if (ask_yes(dd, "Block %u: clear invalid data pointer slot %u?", header_blk, i)) {
+				wr32(hdr + 24 + i * 4, 0);
+				hdr_dirty = 1;
+				seen_data--;
+			}
 			continue;
 		}
 		if (dd->seen[db]) {
 			dd_err(dd, "File header %u: data block %u is cross-referenced", header_blk, db);
 			dd->seen[db] = 2;
+			if (ask_yes(dd, "Block %u: clear cross-referenced data pointer slot %u (block %u)?", header_blk, i, db)) {
+				wr32(hdr + 24 + i * 4, 0);
+				hdr_dirty = 1;
+				seen_data--;
+			}
 			continue;
 		}
 		dd->seen[db] = 1;
@@ -674,24 +687,57 @@ static void walk_file_data(DD *dd, uint32_t header_blk, const uint8_t *hdr)
 				dd_err(dd, "File header %u: cannot read OFS data block %u", header_blk, db);
 				continue;
 			}
-			if (rd32(dbuf + 0) != T_DATA) {
-				dd_err(dd, "OFS data block %u: bad type %u", db, rd32(dbuf + 0));
+			{
+				int dirty = 0;
+				if (rd32(dbuf + 0) != T_DATA) {
+					dd_err(dd, "OFS data block %u: bad type %u (expected %d)", db, rd32(dbuf + 0), T_DATA);
+					if (ask_yes(dd, "OFS data block %u: set type to T_DATA?", db)) { wr32(dbuf + 0, T_DATA); dirty = 1; }
+				}
+				if (rd32(dbuf + 4) != header_blk) {
+					dd_warn(dd, "OFS data block %u: points to header %u (expected %u)", db, rd32(dbuf + 4), header_blk);
+					if (ask_yes(dd, "OFS data block %u: set owner/header to %u?", db, header_blk)) { wr32(dbuf + 4, header_blk); dirty = 1; }
+				}
+				if (rd32(dbuf + 8) == 0) {
+					/* sequence number 0 is invalid; but we don't know the right one here */
+					dd_warn(dd, "OFS data block %u: sequence number is 0", db);
+				}
+				if (rd32(dbuf + 12) > bsize - 24) {
+					dd_warn(dd, "OFS data block %u: data size %u is invalid", db, rd32(dbuf + 12));
+					if (ask_yes(dd, "OFS data block %u: set data size to %u?", db, bsize - 24)) { wr32(dbuf + 12, bsize - 24); dirty = 1; }
+				}
+				if (!header_checksum_ok(dbuf, bsize)) {
+					uint32_t oldc = rd32(dbuf + 20);
+					uint32_t newc = header_checksum(dbuf, bsize);
+					dd_err(dd, "OFS data block %u: bad checksum (stored 0x%08X expected 0x%08X)", db, oldc, newc);
+					if (ask_yes(dd, "OFS data block %u: fix checksum?", db)) { wr32(dbuf + 20, newc); dirty = 1; }
+				} else if (dirty) {
+					wr32(dbuf + 20, header_checksum(dbuf, bsize));
+				}
+				if (dirty) {
+					wr32(dbuf + 20, header_checksum(dbuf, bsize));
+					if (write_block(dd, db, dbuf) == 0) dd_msg("Fixed: OFS data block %u", db);
+					else dd_err(dd, "Failed to write OFS data block %u", db);
+				}
 			}
-			if (rd32(dbuf + 4) != header_blk) {
-				dd_warn(dd, "OFS data block %u: points to header %u (expected %u)", db, rd32(dbuf + 4), header_blk);
-			}
-			if (!header_checksum_ok(dbuf, bsize)) {
-				dd_err(dd, "OFS data block %u: bad checksum", db);
-			}
-			/* next data block pointer at offset 16 */
 			free(dbuf);
 		}
 		/* FFS data blocks have no header - nothing to validate individually */
 	}
 
+	if (hdr_dirty) {
+		/* also update block_count if we cleared pointers */
+		if (block_count != seen_data && ask_yes(dd, "Block %u: update block_count from %u to %u?", header_blk, block_count, seen_data)) {
+			wr32(hdr + 8, seen_data);
+			block_count = seen_data;
+		}
+		wr32(hdr + 20, header_checksum(hdr, bsize));
+		if (write_block(dd, header_blk, hdr) == 0) dd_msg("Fixed: block %u (cleared invalid/cross-linked data pointers)", header_blk);
+		else dd_err(dd, "Failed to write block %u", header_blk);
+	}
 	if (block_count != 0 && seen_data != block_count) {
 		dd_warn(dd, "File/extension block %u: block_count=%u but found %u data pointers",
 			header_blk, block_count, seen_data);
+	}
 	}
 
 	(void)file_size;
@@ -717,49 +763,115 @@ static void walk_file_data(DD *dd, uint32_t header_blk, const uint8_t *hdr)
 				dd_err(dd, "File %u: cannot read extension block %u", header_blk, ext);
 				break;
 			}
-			if (rd32(eb + 0) != T_LIST) {
-				dd_err(dd, "Extension block %u: bad primary type %u (expected %d)", ext, rd32(eb + 0), T_LIST);
-			}
-			if (rds32(eb + bsize - 4) != ST_FILE) {
-				dd_err(dd, "Extension block %u: bad secondary type %d (expected %d)", ext, rds32(eb + bsize - 4), ST_FILE);
-			}
-			if (!header_checksum_ok(eb, bsize)) {
-				dd_err(dd, "Extension block %u: bad checksum", ext);
-			}
-			if (rd32(eb + 4) != ext) {
-				dd_err(dd, "Extension block %u: self pointer mismatch (%u)", ext, rd32(eb + 4));
+			{
+				int dirty = 0;
+				if (rd32(eb + 0) != T_LIST) {
+					dd_err(dd, "Extension block %u: bad primary type %u (expected %d)", ext, rd32(eb + 0), T_LIST);
+					if (ask_yes(dd, "Extension block %u: set primary type to T_LIST?", ext)) { wr32(eb + 0, T_LIST); dirty = 1; }
+				}
+				if (rds32(eb + bsize - 4) != ST_FILE) {
+					dd_err(dd, "Extension block %u: bad secondary type %d (expected %d)", ext, rds32(eb + bsize - 4), ST_FILE);
+					if (ask_yes(dd, "Extension block %u: set secondary type to ST_FILE?", ext)) { wrs32(eb + bsize - 4, ST_FILE); dirty = 1; }
+				}
+				if (rd32(eb + 4) != ext) {
+					dd_err(dd, "Extension block %u: self pointer mismatch (%u, expected %u)", ext, rd32(eb + 4), ext);
+					if (ask_yes(dd, "Extension block %u: fix self pointer?", ext)) { wr32(eb + 4, ext); dirty = 1; }
+				}
+				/* parent pointer for extension blocks should point to file header */
+				{
+					uint32_t par = rd32(eb + bsize - 12);
+					if (par != header_blk) {
+						dd_warn(dd, "Extension block %u: parent is %u (expected file header %u)", ext, par, header_blk);
+						if (ask_yes(dd, "Extension block %u: set parent to %u?", ext, header_blk)) { wr32(eb + bsize - 12, header_blk); dirty = 1; }
+					}
+				}
+				if (!header_checksum_ok(eb, bsize)) {
+					uint32_t oldc = rd32(eb + 20);
+					uint32_t newc = header_checksum(eb, bsize);
+					dd_err(dd, "Extension block %u: bad checksum (stored 0x%08X expected 0x%08X)", ext, oldc, newc);
+					if (ask_yes(dd, "Extension block %u: fix checksum?", ext)) { wr32(eb + 20, newc); dirty = 1; }
+				} else if (dirty) {
+					wr32(eb + 20, header_checksum(eb, bsize));
+				}
+				if (dirty) {
+					wr32(eb + 20, header_checksum(eb, bsize));
+					if (write_block(dd, ext, eb) == 0) dd_msg("Fixed: extension block %u", ext);
+					else dd_err(dd, "Failed to write extension block %u", ext);
+				}
 			}
 			/* walk data pointers in extension */
 			{
 				uint32_t bc = rd32(eb + 8);
 				uint32_t sd = 0;
 				uint32_t k;
+				int ext_dirty = 0;
 				for (k = 0; k < hash_size; k++) {
 					uint32_t db = rd32(eb + 24 + k * 4);
 					if (db == 0) continue;
 					sd++;
 					if (!is_valid_block(dd, db)) {
 						dd_err(dd, "Extension %u: data block %u out of range", ext, db);
+						if (ask_yes(dd, "Extension %u: clear invalid data pointer slot %u?", ext, k)) {
+							wr32(eb + 24 + k * 4, 0);
+							ext_dirty = 1;
+							sd--;
+						}
 						continue;
 					}
 					if (dd->seen[db]) {
 						dd_err(dd, "Extension %u: data block %u cross-referenced", ext, db);
 						dd->seen[db] = 2;
+						if (ask_yes(dd, "Extension %u: clear cross-referenced data pointer slot %u (block %u)?", ext, k, db)) {
+							wr32(eb + 24 + k * 4, 0);
+							ext_dirty = 1;
+							sd--;
+						}
 						continue;
 					}
 					dd->seen[db] = 1;
 					if (!dd->is_ffs) {
 						uint8_t *dbuf = read_block(dd, db);
 						if (dbuf) {
-							if (rd32(dbuf + 0) != T_DATA)
-								dd_err(dd, "OFS data block %u: bad type %u", db, rd32(dbuf + 0));
-							if (!header_checksum_ok(dbuf, bsize))
-								dd_err(dd, "OFS data block %u: bad checksum", db);
+							int dirty = 0;
+							if (rd32(dbuf + 0) != T_DATA) {
+								dd_err(dd, "OFS data block %u: bad type %u (expected %d)", db, rd32(dbuf + 0), T_DATA);
+								if (ask_yes(dd, "OFS data block %u: set type to T_DATA?", db)) { wr32(dbuf + 0, T_DATA); dirty = 1; }
+							}
+							if (rd32(dbuf + 4) != header_blk) {
+								dd_warn(dd, "OFS data block %u: points to header %u (expected %u)", db, rd32(dbuf + 4), header_blk);
+								if (ask_yes(dd, "OFS data block %u: set owner/header to %u?", db, header_blk)) { wr32(dbuf + 4, header_blk); dirty = 1; }
+							}
+							if (rd32(dbuf + 12) > bsize - 24) {
+								dd_warn(dd, "OFS data block %u: data size %u is invalid", db, rd32(dbuf + 12));
+								if (ask_yes(dd, "OFS data block %u: set data size to %u?", db, bsize - 24)) { wr32(dbuf + 12, bsize - 24); dirty = 1; }
+							}
+							if (!header_checksum_ok(dbuf, bsize)) {
+								uint32_t oldc = rd32(dbuf + 20);
+								uint32_t newc = header_checksum(dbuf, bsize);
+								dd_err(dd, "OFS data block %u: bad checksum (stored 0x%08X expected 0x%08X)", db, oldc, newc);
+								if (ask_yes(dd, "OFS data block %u: fix checksum?", db)) { wr32(dbuf + 20, newc); dirty = 1; }
+							} else if (dirty) {
+								wr32(dbuf + 20, header_checksum(dbuf, bsize));
+							}
+							if (dirty) {
+								wr32(dbuf + 20, header_checksum(dbuf, bsize));
+								if (write_block(dd, db, dbuf) == 0) dd_msg("Fixed: OFS data block %u", db);
+								else dd_err(dd, "Failed to write OFS data block %u", db);
+							}
 							free(dbuf);
 						} else {
 							dd_err(dd, "Extension %u: cannot read OFS data block %u", ext, db);
 						}
 					}
+				}
+				if (ext_dirty) {
+					if (bc != sd && ask_yes(dd, "Extension %u: update block_count from %u to %u?", ext, bc, sd)) {
+						wr32(eb + 8, sd);
+						bc = sd;
+					}
+					wr32(eb + 20, header_checksum(eb, bsize));
+					if (write_block(dd, ext, eb) == 0) dd_msg("Fixed: extension block %u (data pointers)", ext);
+					else dd_err(dd, "Failed to write extension block %u", ext);
 				}
 				if (bc != 0 && sd != bc)
 					dd_warn(dd, "Extension block %u: block_count=%u but found %u data pointers", ext, bc, sd);
@@ -775,6 +887,39 @@ static void walk_file_data(DD *dd, uint32_t header_blk, const uint8_t *hdr)
 	}
 }
 
+static int unlink_hash_entry(DD *dd, uint32_t dir_blk, uint32_t prev_blk, uint32_t slot, uint32_t bad_blk, uint32_t next_blk)
+{
+	uint8_t *ob;
+	uint32_t off;
+
+	if (!ask_yes(dd, "Unlink bad hash entry %u (replace with %u)?", bad_blk, next_blk))
+		return 0;
+
+	if (prev_blk == 0) {
+		/* pointer is in directory hash table slot */
+		ob = read_block(dd, dir_blk);
+		if (!ob) { dd_err(dd, "Cannot read directory block %u for unlink", dir_blk); return -1; }
+		off = 24 + slot * 4;
+		wr32(ob + off, next_blk);
+		wr32(ob + 20, header_checksum(ob, dd->bsize));
+		if (write_block(dd, dir_blk, ob) != 0) { free(ob); return -1; }
+		free(ob);
+		dd_msg("Fixed: unlinked block %u from dir %u slot %u", bad_blk, dir_blk, slot);
+		return 1;
+	} else {
+		/* pointer is in previous entry's hash_chain */
+		ob = read_block(dd, prev_blk);
+		if (!ob) { dd_err(dd, "Cannot read block %u for unlink", prev_blk); return -1; }
+		off = dd->bsize - 16;
+		wr32(ob + off, next_blk);
+		wr32(ob + 20, header_checksum(ob, dd->bsize));
+		if (write_block(dd, prev_blk, ob) != 0) { free(ob); return -1; }
+		free(ob);
+		dd_msg("Fixed: unlinked block %u from chain after %u", bad_blk, prev_blk);
+		return 1;
+	}
+}
+
 static void walk_directory(DD *dd, uint32_t dir_blk, const uint8_t *buf, const char *path)
 {
 	uint32_t i;
@@ -782,79 +927,117 @@ static void walk_directory(DD *dd, uint32_t dir_blk, const uint8_t *buf, const c
 
 	for (i = 0; i < hash_size; i++) {
 		uint32_t entry = rd32(buf + 24 + i * 4);
-		if (entry == 0) continue;
-		if (!is_valid_block(dd, entry)) {
-			dd_err(dd, "Directory %u (%s): hash slot %u points to invalid block %u", dir_blk, path, i, entry);
-			continue;
-		}
-		/* walk the chain; the first entry's expected hash slot is i */
-		{
-			uint32_t cur = entry;
-			uint32_t guard = 0;
-			while (cur != 0 && guard < dd->total_blocks) {
-				uint8_t *eb;
-				uint32_t next;
-				uint32_t ptype;
-				int32_t stype;
-				uint8_t name[32];
-				uint8_t namelen;
-				char child_path[PATH_MAX];
+		uint32_t prev = 0;
+		uint32_t cur = entry;
+		uint32_t guard = 0;
 
-				guard++;
-				if (!is_valid_block(dd, cur)) {
-					dd_err(dd, "Directory %u (%s): hash chain contains invalid block %u", dir_blk, path, cur);
-					break;
-				}
-				if (dd->seen[cur]) {
-					dd_err(dd, "Block %u: cross-referenced (in hash chain of dir %u '%s')", cur, dir_blk, path);
-					break;
-				}
-				dd->seen[cur] = 1;
+		while (cur != 0 && guard < dd->total_blocks) {
+			uint8_t *eb;
+			uint32_t next;
+			uint32_t ptype;
+			int32_t stype;
+			uint8_t name[32];
+			uint8_t namelen;
+			char child_path[PATH_MAX];
+			int skip_entry = 0;
 
-				eb = read_block(dd, cur);
-				if (!eb) {
-					dd_err(dd, "Cannot read block %u (entry in dir %u '%s')", cur, dir_blk, path);
-					break;
-				}
-
-				ptype = rd32(eb + 0);
-				stype = rds32(eb + dd->bsize - 4);
-				namelen = eb[dd->bsize - 80];
-				if (namelen > AFFS_NAMEMAX) namelen = AFFS_NAMEMAX;
-				memcpy(name, eb + dd->bsize - 80 + 1, namelen);
-				name[namelen] = 0;
-
-				/* build child path */
+			guard++;
+			if (!is_valid_block(dd, cur)) {
+				dd_err(dd, "Directory %u (%s): hash chain contains invalid block %u", dir_blk, path, cur);
+				if (unlink_hash_entry(dd, dir_blk, prev, i, cur, 0) == 1)
+					break; /* caller should rescan, but safe to stop this chain */
+				break;
+			}
+			if (dd->seen[cur]) {
+				dd_err(dd, "Block %u: cross-referenced (in hash chain of dir %u '%s')", cur, dir_blk, path);
+				/* Try to unlink this duplicate reference from the chain */
 				{
-					size_t plen = strlen(path);
-					size_t nlen = namelen;
-					size_t k;
-					size_t pos = 0;
-					if (plen + 1 + nlen + 1 < sizeof(child_path)) {
-						memcpy(child_path, path, plen);
-						pos = plen;
-						if (plen > 0 && path[plen-1] != ':' && path[plen-1] != '/')
-							child_path[pos++] = '/';
-						for (k = 0; k < nlen; k++)
-							child_path[pos++] = (char)name[k];
-						child_path[pos] = 0;
-					} else {
-						strncpy(child_path, path, sizeof(child_path)-1);
-						child_path[sizeof(child_path)-1] = 0;
+					uint8_t *tmp = read_block(dd, cur);
+					uint32_t dup_next = 0;
+					if (tmp) { dup_next = rd32(tmp + dd->bsize - 16); free(tmp); }
+					/* only unlink if it looks like the same chain context; be conservative */
+					if (unlink_hash_entry(dd, dir_blk, prev, i, cur, dup_next) == 1) {
+						cur = dup_next;
+						continue;
+					}
+				}
+				break;
+			}
+			dd->seen[cur] = 1;
+
+			eb = read_block(dd, cur);
+			if (!eb) {
+				dd_err(dd, "Cannot read block %u (entry in dir %u '%s')", cur, dir_blk, path);
+				if (unlink_hash_entry(dd, dir_blk, prev, i, cur, 0) == 1)
+					break;
+				break;
+			}
+
+			ptype = rd32(eb + 0);
+			stype = rds32(eb + dd->bsize - 4);
+			namelen = eb[dd->bsize - 80];
+			if (namelen > AFFS_NAMEMAX) namelen = AFFS_NAMEMAX;
+			memcpy(name, eb + dd->bsize - 80 + 1, namelen);
+			name[namelen] = 0;
+
+			/* build child path */
+			{
+				size_t plen = strlen(path);
+				size_t nlen = namelen;
+				size_t k;
+				size_t pos = 0;
+				if (plen + 1 + nlen + 1 < sizeof(child_path)) {
+					memcpy(child_path, path, plen);
+					pos = plen;
+					if (plen > 0 && path[plen-1] != ':' && path[plen-1] != '/')
+						child_path[pos++] = '/';
+					for (k = 0; k < nlen; k++)
+						child_path[pos++] = (char)name[k];
+					child_path[pos] = 0;
+				} else {
+					strncpy(child_path, path, sizeof(child_path)-1);
+					child_path[sizeof(child_path)-1] = 0;
+				}
+			}
+
+			next = rd32(eb + dd->bsize - 16); /* hash_chain */
+
+			if (ptype != T_SHORT) {
+				dd_err(dd, "Block %u '%s': bad primary type %u", cur, child_path, ptype);
+				if (unlink_hash_entry(dd, dir_blk, prev, i, cur, next) == 1) {
+					free(eb);
+					/* do not advance prev; cur becomes next */
+					/* but we already marked cur as seen - leave it */
+					cur = next;
+					continue;
+				}
+				free(eb);
+				break;
+			}
+
+			/* Fixable field issues (apply before checksum recompute) */
+			{
+				int dirty = 0;
+
+				if (rd32(eb + 4) != cur) {
+					dd_err(dd, "Block %u '%s': self pointer is %u (expected %u)", cur, child_path, rd32(eb + 4), cur);
+					if (ask_yes(dd, "Block %u: fix self pointer to %u?", cur, cur)) {
+						wr32(eb + 4, cur);
+						dirty = 1;
 					}
 				}
 
-				if (ptype != T_SHORT) {
-					dd_err(dd, "Block %u '%s': bad primary type %u", cur, child_path, ptype);
-					free(eb);
-					break;
-				}
-				if (!header_checksum_ok(eb, dd->bsize)) {
-					dd_err(dd, "Block %u '%s': bad checksum (stored 0x%08X expected 0x%08X)",
-						cur, child_path, rd32(eb + 20), header_checksum(eb, dd->bsize));
-				}
-				if (rd32(eb + 4) != cur) {
-					dd_err(dd, "Block %u '%s': self pointer is %u", cur, child_path, rd32(eb + 4));
+				/* name length check/fix */
+				if (eb[dd->bsize - 80] > AFFS_NAMEMAX) {
+					uint8_t badlen = eb[dd->bsize - 80];
+					dd_err(dd, "Block %u '%s': invalid name length %u", cur, child_path, (unsigned)badlen);
+					if (ask_yes(dd, "Block %u: clamp name length to %d?", cur, AFFS_NAMEMAX)) {
+						eb[dd->bsize - 80] = AFFS_NAMEMAX;
+						namelen = AFFS_NAMEMAX;
+						memcpy(name, eb + dd->bsize - 80 + 1, namelen);
+						name[namelen] = 0;
+						dirty = 1;
+					}
 				}
 
 				/* parent check */
@@ -862,45 +1045,66 @@ static void walk_directory(DD *dd, uint32_t dir_blk, const uint8_t *buf, const c
 					uint32_t par = rd32(eb + dd->bsize - 12);
 					if (par != dir_blk) {
 						dd_err(dd, "Block %u '%s': parent is %u (expected %u)", cur, child_path, par, dir_blk);
+						if (ask_yes(dd, "Block %u '%s': set parent to %u?", cur, child_path, dir_blk)) {
+							wr32(eb + dd->bsize - 12, dir_blk);
+							dirty = 1;
+						}
 					}
 				}
 
-				/* name length check */
-				if (eb[dd->bsize - 80] > AFFS_NAMEMAX) {
-					dd_err(dd, "Block %u '%s': invalid name length %u", cur, child_path, (unsigned)eb[dd->bsize - 80]);
-				}
-
-				/* hash slot check (only meaningful for first in slot? actually all entries in this chain belong to same slot) */
-				{
-					uint32_t h = affs_hash_name(dd->is_intl, (unsigned char)dd->hash_size, name, namelen);
-					if (h != i) {
-						dd_warn(dd, "Block %u '%s': name hashes to slot %u but is in slot %u", cur, child_path, h, i);
+				/* checksum */
+				if (!header_checksum_ok(eb, dd->bsize)) {
+					uint32_t oldc = rd32(eb + 20);
+					uint32_t newc = header_checksum(eb, dd->bsize);
+					dd_err(dd, "Block %u '%s': bad checksum (stored 0x%08X expected 0x%08X)", cur, child_path, oldc, newc);
+					if (ask_yes(dd, "Block %u: fix header checksum (0x%08X -> 0x%08X)?", cur, oldc, newc)) {
+						wr32(eb + 20, newc);
+						dirty = 1;
 					}
+				} else if (dirty) {
+					wr32(eb + 20, header_checksum(eb, dd->bsize));
 				}
 
-				if (dd->verbose) {
-					dd_msg("  %s  (block %u, type %d)", child_path, cur, (int)stype);
+				if (dirty) {
+					wr32(eb + 20, header_checksum(eb, dd->bsize));
+					if (write_block(dd, cur, eb) == 0)
+						dd_msg("Fixed: block %u '%s' (header fields/checksum)", cur, child_path);
+					else
+						dd_err(dd, "Failed to write fixed block %u '%s'", cur, child_path);
 				}
-
-				if (stype == ST_USERDIR) {
-					/* recurse into directory */
-					walk_directory(dd, cur, eb, child_path);
-				} else if (stype == ST_FILE) {
-					walk_file_data(dd, cur, eb);
-				} else if (stype == ST_LINKFILE || stype == ST_LINKDIR || stype == ST_SOFTLINK) {
-					/* link blocks: no data blocks, but validate basic fields */
-					/* soft link stores target in data area (not as blocks) */
-				} else {
-					dd_err(dd, "Block %u '%s': unknown secondary type %d", cur, child_path, (int)stype);
-				}
-
-				next = rd32(eb + dd->bsize - 16); /* hash_chain */
-				free(eb);
-				cur = next;
 			}
-			if (guard >= dd->total_blocks && cur != 0)
-				dd_err(dd, "Directory %u (%s): hash chain too long (cycle?) at slot %u", dir_blk, path, i);
+
+			/* hash slot check (after possible name fix) */
+			{
+				uint32_t h = affs_hash_name(dd->is_intl, (unsigned char)dd->hash_size, name, namelen);
+				if (h != i) {
+					dd_warn(dd, "Block %u '%s': name hashes to slot %u but is in slot %u (cannot auto-relocate safely)", cur, child_path, h, i);
+				}
+			}
+
+			if (dd->verbose) {
+				dd_msg("  %s  (block %u, type %d)", child_path, cur, (int)stype);
+			}
+
+			if (stype == ST_USERDIR) {
+				walk_directory(dd, cur, eb, child_path);
+			} else if (stype == ST_FILE) {
+				walk_file_data(dd, cur, eb);
+			} else if (stype == ST_LINKFILE || stype == ST_LINKDIR || stype == ST_SOFTLINK) {
+				/* link blocks: no data blocks */
+			} else {
+				dd_err(dd, "Block %u '%s': unknown secondary type %d", cur, child_path, (int)stype);
+			}
+
+			/* Re-read next in case we modified? we didn't modify next; but be safe */
+			next = rd32(eb + dd->bsize - 16);
+			free(eb);
+			prev = cur;
+			cur = next;
+			(void)skip_entry;
 		}
+		if (guard >= dd->total_blocks && cur != 0)
+			dd_err(dd, "Directory %u (%s): hash chain too long (cycle?) at slot %u", dir_blk, path, i);
 	}
 }
 
@@ -930,10 +1134,28 @@ static int check_root(DD *dd)
 		dd_err(dd, "Root block %u: bad secondary type %d (expected %d)", dd->root_block, stype, ST_ROOT);
 		ok = 0;
 	}
-	if (!header_checksum_ok(root, bsize)) {
-		dd_err(dd, "Root block %u: bad checksum (stored 0x%08X expected 0x%08X)",
-			dd->root_block, rd32(root + 20), header_checksum(root, bsize));
-		ok = 0;
+	{
+		int dirty = 0;
+		if (!header_checksum_ok(root, bsize)) {
+			uint32_t oldc = rd32(root + 20);
+			uint32_t newc = header_checksum(root, bsize);
+			dd_err(dd, "Root block %u: bad checksum (stored 0x%08X expected 0x%08X)", dd->root_block, oldc, newc);
+			if (ask_yes(dd, "Root block %u: fix checksum?", dd->root_block)) { wr32(root + 20, newc); dirty = 1; ok = 1; }
+			else ok = 0;
+		}
+		/* bitmap flag */
+		{
+			int32_t bm_flag = rds32(root + bsize - 200);
+			if (bm_flag != BM_VALID) {
+				dd_warn(dd, "Root block: bitmap valid flag is %d (expected -1). Bitmap may be stale.", (int)bm_flag);
+				if (ask_yes(dd, "Root block: set bitmap valid flag to -1?")) { wrs32(root + bsize - 200, BM_VALID); dirty = 1; }
+			}
+		}
+		if (dirty) {
+			wr32(root + 20, header_checksum(root, bsize));
+			if (write_block(dd, dd->root_block, root) == 0) dd_msg("Fixed: root block %u", dd->root_block);
+			else dd_err(dd, "Failed to write root block %u", dd->root_block);
+		}
 	}
 
 	{
@@ -949,13 +1171,7 @@ static int check_root(DD *dd)
 		}
 	}
 
-	/* bitmap flag */
-	{
-		int32_t bm_flag = rds32(root + bsize - 200);
-		if (bm_flag != BM_VALID) {
-			dd_warn(dd, "Root block: bitmap valid flag is %d (expected -1). Bitmap may be stale.", (int)bm_flag);
-		}
-	}
+	/* bitmap flag handled above */
 
 	/* check bitmap block pointers are in range */
 	{
@@ -1161,7 +1377,7 @@ static void usage(const char *prog)
 		"Usage: %s [options] <volume-image-or-device>\n"
 		"\n"
 		"Options:\n"
-		"  -f, --fix       Attempt repairs (rebuild bitmap, fix checksums/flags)\n"
+		"  -f, --fix       Attempt repairs (checksums, pointers, hash chain, bitmap)\n"
 		"  -y, --yes       Assume yes to repair prompts\n"
 		"  -v, --verbose   Verbose output (list all files)\n"
 		"  -n, --dry-run   Check only, never write (default)\n"
