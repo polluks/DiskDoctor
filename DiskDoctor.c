@@ -600,8 +600,15 @@ static int load_bitmap(DD *dd)
 			continue;
 		}
 		if (!bitmap_checksum_ok(bb, bsize)) {
+			uint32_t oldc = rd32(bb);
+			uint32_t newc = bitmap_checksum(bb, bsize);
 			dd_err(dd, "Bitmap block %u has bad checksum (stored 0x%08X, computed 0x%08X)",
-				blk, rd32(bb), bitmap_checksum(bb, bsize));
+				blk, oldc, newc);
+			if (ask_yes(dd, "Bitmap block %u: fix checksum?", blk)) {
+				wr32(bb, newc);
+				if (write_block(dd, blk, bb) == 0) dd_msg("Fixed: bitmap block %u checksum", blk);
+				else dd_err(dd, "Failed to write bitmap block %u", blk);
+			}
 		}
 		/* mark the bitmap block itself as seen */
 		if (dd->seen[blk])

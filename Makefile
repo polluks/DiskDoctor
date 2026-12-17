@@ -18,7 +18,10 @@ all: $(TARGET)
 $(TARGET): $(SRC)
 	$(CC) $(CFLAGS) -o $@ $(SRC) $(LDFLAGS)
 
+test: $(TARGET)
+	TMPDIR=/tmp/opencode bash tests/run_tests.sh
+
 clean:
 	rm -f $(TARGET)
 
-.PHONY: all clean
+.PHONY: all clean test
